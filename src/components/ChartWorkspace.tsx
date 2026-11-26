@@ -12,8 +12,10 @@ import {
   Candle,
   DrawingItem,
   DrawingPoint,
+  DrawingStyle,
   DrawingTool,
   IndicatorSettings,
+  LineDashStyle,
   SymbolItem,
   ThemeMode,
 } from '../types';
@@ -31,6 +33,7 @@ interface ChartWorkspaceProps {
   theme: ThemeMode;
   indicators: IndicatorSettings;
   activeTool: DrawingTool;
+  drawingStyle: DrawingStyle;
   drawings: DrawingItem[];
   onAddDrawing: (drawing: DrawingItem) => void;
   onDeleteDrawing: (id: string) => void;
@@ -65,6 +68,21 @@ const FIB_LEVELS = [
   { ratio: 1, label: '100%', color: '#94A3B8' },
 ];
 
+function getDashArray(style: LineDashStyle | undefined, width: number): string | undefined {
+  if (style === 'dashed') return `${width * 4} ${width * 2.5}`;
+  if (style === 'dotted') return `${width} ${width * 2}`;
+  return undefined;
+}
+
+function hexToRgba(hex: string, alpha: number): string {
+  const clean = hex.replace('#', '');
+  if (clean.length !== 6) return `rgba(59, 130, 246, ${alpha})`;
+  const r = parseInt(clean.slice(0, 2), 16);
+  const g = parseInt(clean.slice(2, 4), 16);
+  const b = parseInt(clean.slice(4, 6), 16);
+  return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+}
+
 function getChartTheme(theme: ThemeMode) {
   const isDark = theme === 'dark';
   return {
@@ -87,6 +105,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
   theme,
   indicators,
   activeTool,
+  drawingStyle,
   drawings,
   onAddDrawing,
   onDeleteDrawing,
@@ -129,7 +148,6 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
   const [mainSize, setMainSize] = useState({ width: 0, height: 0 });
   const [hoverTime, setHoverTime] = useState<number | null>(null);
 
-  // Precompute all indicator series
   const computed = useMemo(() => {
     const ma7 = calculateSMA(candles, 7);
     const ma25 = calculateSMA(candles, 25);
@@ -200,7 +218,6 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
     };
   }, [hoverTime, candles, computed]);
 
-  // Reset draft when switching tool or symbol
   useEffect(() => {
     setDraftPoints([]);
     setCursorPoint(null);
@@ -209,7 +226,6 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
     }
   }, [activeTool, symbolItem.symbol]);
 
-  // Keyboard delete for selected drawing
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.key === 'Delete' || e.key === 'Backspace') && selectedDrawingId) {
@@ -250,7 +266,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
       },
       rightPriceScale: {
         borderColor: palette.border,
-        scaleMargins: { top: 0.1, bottom: 0.2 },
+        scaleMargins: { top: 0.1, bottom: 0.14 },
       },
       timeScale: {
         borderColor: palette.border,
@@ -639,7 +655,6 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
         return { time: timeVal, price: Number(price.toFixed(symbolItem.decimals)) };
       }
 
-      // Fallback to nearest candle via logical index if clicking in right-offset whitespace
       const logical = chart.timeScale().coordinateToLogical(x);
       if (logical !== null) {
         const idx = Math.max(0, Math.min(candles.length - 1, Math.round(logical)));
@@ -663,7 +678,9 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
         id: `d-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         tool: 'hline',
         points: [pt],
-        color: '#3B82F6',
+        color: drawingStyle.color,
+        lineWidth: drawingStyle.lineWidth,
+        lineStyle: drawingStyle.lineStyle,
       });
       onToolComplete();
       return;
@@ -673,18 +690,13 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
       setDraftPoints([pt]);
       setCursorPoint(pt);
     } else {
-      const colorMap: Record<Exclude<DrawingTool, 'cursor'>, string> = {
-        trendline: '#3B82F6',
-        hline: '#3B82F6',
-        ray: '#F59E0B',
-        rect: '#8B5CF6',
-        fib: '#10B981',
-      };
       onAddDrawing({
         id: `d-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         tool: activeTool,
         points: [draftPoints[0], pt],
-        color: colorMap[activeTool],
+        color: drawingStyle.color,
+        lineWidth: drawingStyle.lineWidth,
+        lineStyle: drawingStyle.lineStyle,
       });
       setDraftPoints([]);
       setCursorPoint(null);
@@ -702,10 +714,18 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
   const renderDrawingSvg = (item: DrawingItem, isPreview = false) => {
     const isSelected = !isPreview && item.id === selectedDrawingId;
     const stroke = isSelected ? '#F59E0B' : item.color;
+    const baseWidth = item.lineWidth ?? 2;
+    const strokeWidth = isSelected ? baseWidth + 0.8 : baseWidth;
+    const dashArray = getDashArray(item.lineStyle ?? 'solid', baseWidth);
+    const strokeLinecap = item.lineStyle === 'dotted' ? ('round' as const) : ('butt' as const);
+
     const interactiveProps = isPreview
       ? {}
       : {
-          style: { pointerEvents: activeTool === 'cursor' ? ('stroke' as const) : ('none' as const), cursor: 'pointer' },
+          style: {
+            pointerEvents: activeTool === 'cursor' ? ('stroke' as const) : ('none' as const),
+            cursor: 'pointer',
+          },
           onClick: (e: React.MouseEvent) => {
             e.stopPropagation();
             setSelectedDrawingId(item.id === selectedDrawingId ? null : item.id);
@@ -725,8 +745,9 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
             x2={w}
             y2={y}
             stroke={stroke}
-            strokeWidth={isSelected ? 2 : 1.5}
-            strokeDasharray="5 4"
+            strokeWidth={strokeWidth}
+            strokeDasharray={dashArray}
+            strokeLinecap={strokeLinecap}
             pointerEvents="none"
           />
           <rect x={Math.max(4, w - 74)} y={y - 10} width={70} height={19} rx={4} fill={stroke} pointerEvents="none" />
@@ -754,9 +775,19 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
       return (
         <g key={item.id}>
           <line x1={p1.x} y1={p1.y} x2={p2.x} y2={p2.y} stroke="transparent" strokeWidth={14} {...interactiveProps} />
-          <line x1={p1.x} y1={p1.y} x2={p2.x} y2={p2.y} stroke={stroke} strokeWidth={isSelected ? 2.4 : 1.8} pointerEvents="none" />
-          <circle cx={p1.x} cy={p1.y} r={3.5} fill={stroke} pointerEvents="none" />
-          <circle cx={p2.x} cy={p2.y} r={3.5} fill={stroke} pointerEvents="none" />
+          <line
+            x1={p1.x}
+            y1={p1.y}
+            x2={p2.x}
+            y2={p2.y}
+            stroke={stroke}
+            strokeWidth={strokeWidth}
+            strokeDasharray={dashArray}
+            strokeLinecap={strokeLinecap}
+            pointerEvents="none"
+          />
+          <circle cx={p1.x} cy={p1.y} r={Math.max(3, baseWidth + 1.2)} fill={stroke} pointerEvents="none" />
+          <circle cx={p2.x} cy={p2.y} r={Math.max(3, baseWidth + 1.2)} fill={stroke} pointerEvents="none" />
         </g>
       );
     }
@@ -770,8 +801,18 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
       return (
         <g key={item.id}>
           <line x1={p1.x} y1={p1.y} x2={extX} y2={extY} stroke="transparent" strokeWidth={14} {...interactiveProps} />
-          <line x1={p1.x} y1={p1.y} x2={extX} y2={extY} stroke={stroke} strokeWidth={isSelected ? 2.4 : 1.8} pointerEvents="none" />
-          <circle cx={p1.x} cy={p1.y} r={3.5} fill={stroke} pointerEvents="none" />
+          <line
+            x1={p1.x}
+            y1={p1.y}
+            x2={extX}
+            y2={extY}
+            stroke={stroke}
+            strokeWidth={strokeWidth}
+            strokeDasharray={dashArray}
+            strokeLinecap={strokeLinecap}
+            pointerEvents="none"
+          />
+          <circle cx={p1.x} cy={p1.y} r={Math.max(3, baseWidth + 1.2)} fill={stroke} pointerEvents="none" />
           <circle cx={p2.x} cy={p2.y} r={3} fill={stroke} opacity={0.7} pointerEvents="none" />
         </g>
       );
@@ -789,9 +830,10 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
             y={ry}
             width={rw}
             height={rh}
-            fill={isSelected ? 'rgba(245, 158, 11, 0.16)' : 'rgba(139, 92, 246, 0.14)'}
+            fill={hexToRgba(stroke, isSelected ? 0.18 : 0.13)}
             stroke={stroke}
-            strokeWidth={isSelected ? 2 : 1.5}
+            strokeWidth={strokeWidth}
+            strokeDasharray={dashArray}
             style={{ pointerEvents: activeTool === 'cursor' && !isPreview ? 'all' : 'none', cursor: 'pointer' }}
             onClick={(e) => {
               if (isPreview) return;
@@ -833,8 +875,9 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
                   x2={xEnd}
                   y2={ly}
                   stroke={isSelected ? '#F59E0B' : lv.color}
-                  strokeWidth={1.1}
-                  opacity={0.85}
+                  strokeWidth={Math.max(1, baseWidth * 0.7)}
+                  strokeDasharray={dashArray}
+                  opacity={0.88}
                   {...interactiveProps}
                 />
                 <text
@@ -861,6 +904,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
     val === undefined || Number.isNaN(val) ? '--' : val.toFixed(digits);
 
   const isBull = readout.candle ? readout.candle.close >= readout.candle.open : true;
+  const hasOverlayIndicator = indicators.ma || indicators.ema || indicators.boll;
 
   return (
     <div className="chart-stack">
@@ -879,26 +923,28 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
               <span>收 <b className={isBull ? 'up' : 'down'}>{fmt(readout.candle.close)}</b></span>
             </div>
           )}
-          <div className="legend-row ind-row">
-            {indicators.ma && (
-              <>
-                <span style={{ color: '#F59E0B' }}>MA7 {fmt(readout.ma7)}</span>
-                <span style={{ color: '#A855F7' }}>MA25 {fmt(readout.ma25)}</span>
-                <span style={{ color: '#06B6D4' }}>MA99 {fmt(readout.ma99)}</span>
-              </>
-            )}
-            {indicators.ema && (
-              <>
-                <span style={{ color: '#38BDF8' }}>EMA12 {fmt(readout.ema12)}</span>
-                <span style={{ color: '#FB7185' }}>EMA26 {fmt(readout.ema26)}</span>
-              </>
-            )}
-            {indicators.boll && (
-              <span style={{ color: '#3B82F6' }}>
-                BOLL(20,2) U:{fmt(readout.bollUpper)} M:{fmt(readout.bollMid)} L:{fmt(readout.bollLower)}
-              </span>
-            )}
-          </div>
+          {hasOverlayIndicator && (
+            <div className="legend-row ind-row">
+              {indicators.ma && (
+                <>
+                  <span style={{ color: '#F59E0B' }}>MA7 {fmt(readout.ma7)}</span>
+                  <span style={{ color: '#A855F7' }}>MA25 {fmt(readout.ma25)}</span>
+                  <span style={{ color: '#06B6D4' }}>MA99 {fmt(readout.ma99)}</span>
+                </>
+              )}
+              {indicators.ema && (
+                <>
+                  <span style={{ color: '#38BDF8' }}>EMA12 {fmt(readout.ema12)}</span>
+                  <span style={{ color: '#FB7185' }}>EMA26 {fmt(readout.ema26)}</span>
+                </>
+              )}
+              {indicators.boll && (
+                <span style={{ color: '#3B82F6' }}>
+                  BOLL(20,2) U:{fmt(readout.bollUpper)} M:{fmt(readout.bollMid)} L:{fmt(readout.bollLower)}
+                </span>
+              )}
+            </div>
+          )}
         </div>
 
         {/* Drawing Mode Hint / Selected Drawing Action Pill */}
@@ -949,7 +995,9 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
                 id: 'preview',
                 tool: activeTool,
                 points: [draftPoints[0], cursorPoint],
-                color: '#3B82F6',
+                color: drawingStyle.color,
+                lineWidth: drawingStyle.lineWidth,
+                lineStyle: drawingStyle.lineStyle,
               },
               true
             )}

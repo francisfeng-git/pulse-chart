@@ -1,4 +1,4 @@
-import { ApiKeys, Candle, FeedStatus, SymbolItem, TickerStats, Timeframe } from '../types';
+import { ApiKeys, Candle, FeedStatus, SymbolItem, TickerStats, Timeframe, WatchlistQuote } from '../types';
 import { getTimeframeSeconds } from './symbols';
 
 const OKX_BAR_MAP: Record<Timeframe, string> = {
@@ -8,15 +8,6 @@ const OKX_BAR_MAP: Record<Timeframe, string> = {
   '1h': '1H',
   '4h': '4H',
   '1d': '1D',
-};
-
-const TWELVEDATA_INTERVAL_MAP: Record<Timeframe, string> = {
-  '1m': '1min',
-  '5m': '5min',
-  '15m': '15min',
-  '1h': '1h',
-  '4h': '4h',
-  '1d': '1day',
 };
 
 const ALPACA_TF_MAP: Record<Timeframe, string> = {
@@ -62,7 +53,6 @@ export function computeTickerFromCandles(candles: Candle[]): TickerStats {
   };
 }
 
-// Deterministic seeded pseudo-random for realistic US stock demo history
 function createSeededRandom(seedStr: string) {
   let h = 2166136261 >>> 0;
   for (let i = 0; i < seedStr.length; i++) {
@@ -84,7 +74,8 @@ export function generateDemoCandles(symbol: SymbolItem, timeframe: Timeframe, co
   const base = symbol.basePrice ?? 150;
   const rand = createSeededRandom(`${symbol.symbol}-${timeframe}`);
 
-  const volatility = timeframe === '1d' ? 0.018 : timeframe === '4h' ? 0.011 : timeframe === '1h' ? 0.0065 : 0.0032;
+  const volatility =
+    timeframe === '1d' ? 0.018 : timeframe === '4h' ? 0.011 : timeframe === '1h' ? 0.0065 : 0.0032;
   const candles: Candle[] = [];
   let price = base * (0.94 + rand() * 0.12);
 
@@ -98,7 +89,9 @@ export function generateDemoCandles(symbol: SymbolItem, timeframe: Timeframe, co
     const wickDown = rand() * volatility * price * 0.85;
     const high = Math.max(open, close) + wickUp;
     const low = Math.max(0.5, Math.min(open, close) - wickDown);
-    const volume = Math.round((80000 + rand() * 450000) * (1 + Math.abs(close - open) / (price * volatility + 0.001)));
+    const volume = Math.round(
+      (80000 + rand() * 450000) * (1 + Math.abs(close - open) / (price * volatility + 0.001))
+    );
 
     candles.push({
       time,
@@ -133,7 +126,7 @@ async function fetchBinanceHistory(symbol: string, timeframe: Timeframe, limit =
         volume: Number(d[5]),
       }));
     } catch {
-      // try next endpoint
+      // try next
     }
   }
   throw new Error('Binance REST unavailable');
@@ -179,27 +172,6 @@ async function fetchCrypto24hTicker(symbol: string): Promise<TickerStats | null>
   }
 }
 
-async function fetchTwelveDataHistory(symbol: string, timeframe: Timeframe, apiKey: string): Promise<Candle[]> {
-  const interval = TWELVEDATA_INTERVAL_MAP[timeframe];
-  const url = `https://api.twelvedata.com/time_series?symbol=${encodeURIComponent(symbol)}&interval=${interval}&outputsize=250&apikey=${encodeURIComponent(apiKey)}`;
-  const res = await fetch(url);
-  if (!res.ok) throw new Error('TwelveData REST failed');
-  const json = await res.json();
-  if (json.status === 'error' || !Array.isArray(json.values)) {
-    throw new Error(json.message || 'TwelveData error');
-  }
-  return json.values
-    .map((v: { datetime: string; open: string; high: string; low: string; close: string; volume?: string }) => ({
-      time: Math.floor(new Date(v.datetime.replace(' ', 'T') + 'Z').getTime() / 1000),
-      open: Number(v.open),
-      high: Number(v.high),
-      low: Number(v.low),
-      close: Number(v.close),
-      volume: Number(v.volume ?? 0),
-    }))
-    .reverse();
-}
-
 async function fetchAlpacaHistory(
   symbol: string,
   timeframe: Timeframe,
@@ -207,15 +179,19 @@ async function fetchAlpacaHistory(
   apiSecret: string
 ): Promise<Candle[]> {
   const tf = ALPACA_TF_MAP[timeframe];
-  const start = new Date(Date.now() - 1000 * 60 * 60 * 24 * (timeframe === '1d' ? 365 : 14)).toISOString();
-  const url = `https://data.alpaca.markets/v2/stocks/${encodeURIComponent(symbol)}/bars?timeframe=${tf}&start=${encodeURIComponent(start)}&limit=300&feed=iex`;
+  const daysBack = timeframe === '1d' ? 365 : timeframe === '4h' ? 90 : timeframe === '1h' ? 30 : 10;
+  const start = new Date(Date.now() - 1000 * 60 * 60 * 24 * daysBack).toISOString();
+  const url = `https://data.alpaca.markets/v2/stocks/${encodeURIComponent(
+    symbol
+  )}/bars?timeframe=${tf}&start=${encodeURIComponent(start)}&limit=300&feed=iex`;
+
   const res = await fetch(url, {
     headers: {
       'APCA-API-KEY-ID': apiKey,
       'APCA-API-SECRET-KEY': apiSecret,
     },
   });
-  if (!res.ok) throw new Error('Alpaca REST failed');
+  if (!res.ok) throw new Error(`Alpaca HTTP ${res.status}`);
   const json = await res.json();
   if (!Array.isArray(json.bars) || json.bars.length === 0) {
     throw new Error('Alpaca empty bars');
@@ -228,6 +204,39 @@ async function fetchAlpacaHistory(
     close: b.c,
     volume: b.v,
   }));
+}
+
+async function fetchAlpacaSnapshotTicker(
+  symbol: string,
+  apiKey: string,
+  apiSecret: string
+): Promise<TickerStats | null> {
+  try {
+    const url = `https://data.alpaca.markets/v2/stocks/${encodeURIComponent(symbol)}/snapshot?feed=iex`;
+    const res = await fetch(url, {
+      headers: {
+        'APCA-API-KEY-ID': apiKey,
+        'APCA-API-SECRET-KEY': apiSecret,
+      },
+    });
+    if (!res.ok) return null;
+    const snap = await res.json();
+    const price = Number(snap?.latestTrade?.p ?? snap?.dailyBar?.c ?? 0);
+    const prevClose = Number(snap?.prevDailyBar?.c ?? snap?.dailyBar?.o ?? price);
+    if (!price) return null;
+    const change = price - prevClose;
+    const changePercent = prevClose ? (change / prevClose) * 100 : 0;
+    return {
+      price,
+      change,
+      changePercent,
+      high24h: Number(snap?.dailyBar?.h ?? price),
+      low24h: Number(snap?.dailyBar?.l ?? price),
+      volume24h: Number(snap?.dailyBar?.v ?? 0),
+    };
+  } catch {
+    return null;
+  }
 }
 
 export interface SubscriptionCallbacks {
@@ -323,7 +332,7 @@ export function subscribeMarketFeed(
             volume: Number(k.v),
           });
         } catch {
-          // ignore malformed frames
+          // ignore
         }
       };
       ws.onerror = () => {
@@ -376,43 +385,68 @@ export function subscribeMarketFeed(
     }
   };
 
-  const connectFinnhubWs = (lastCandle: Candle) => {
-    if (!apiKeys.finnhubKey || cancelled) return;
+  const connectAlpacaWs = (lastCandle: Candle) => {
+    if (!apiKeys.alpacaKey || !apiKeys.alpacaSecret || cancelled) return;
     const step = getTimeframeSeconds(timeframe);
     let current = { ...lastCandle };
     try {
-      ws = new WebSocket(`wss://ws.finnhub.io?token=${encodeURIComponent(apiKeys.finnhubKey)}`);
+      ws = new WebSocket('wss://stream.data.alpaca.markets/v2/iex');
       ws.onopen = () => {
-        ws?.send(JSON.stringify({ type: 'subscribe', symbol: symbolItem.symbol }));
-        if (!cancelled) callbacks.onStatus?.('live', 'Finnhub 实时');
+        ws?.send(
+          JSON.stringify({
+            action: 'auth',
+            key: apiKeys.alpacaKey,
+            secret: apiKeys.alpacaSecret,
+          })
+        );
       };
       ws.onmessage = (event) => {
         if (cancelled) return;
         try {
-          const msg = JSON.parse(event.data);
-          if (msg.type !== 'trade' || !Array.isArray(msg.data) || msg.data.length === 0) return;
-          const trade = msg.data[msg.data.length - 1];
-          const price = Number(trade.p);
-          const vol = Number(trade.v ?? 0);
-          const slot = Math.floor(Math.floor(Number(trade.t) / 1000) / step) * step;
-          if (slot > current.time) {
-            current = { time: slot, open: current.close, high: price, low: price, close: price, volume: vol };
-          } else {
-            current = {
-              ...current,
-              high: Math.max(current.high, price),
-              low: Math.min(current.low, price),
-              close: price,
-              volume: current.volume + vol,
-            };
+          const items = JSON.parse(event.data);
+          if (!Array.isArray(items)) return;
+          for (const msg of items) {
+            if (msg.T === 'success' && msg.msg === 'authenticated') {
+              ws?.send(
+                JSON.stringify({
+                  action: 'subscribe',
+                  trades: [symbolItem.symbol],
+                  bars: [symbolItem.symbol],
+                })
+              );
+              callbacks.onStatus?.('live', 'Alpaca 实时');
+            } else if (msg.T === 't' && msg.S === symbolItem.symbol) {
+              const price = Number(msg.p);
+              const size = Number(msg.s ?? 0);
+              const ts = Math.floor(new Date(msg.t).getTime() / 1000);
+              const slot = Math.floor(ts / step) * step;
+              if (slot > current.time) {
+                current = {
+                  time: slot,
+                  open: current.close,
+                  high: Math.max(current.close, price),
+                  low: Math.min(current.close, price),
+                  close: price,
+                  volume: size,
+                };
+              } else {
+                current = {
+                  ...current,
+                  high: Math.max(current.high, price),
+                  low: Math.min(current.low, price),
+                  close: price,
+                  volume: current.volume + size,
+                };
+              }
+              callbacks.onUpdate(current);
+            }
           }
-          callbacks.onUpdate(current);
         } catch {
           // ignore
         }
       };
     } catch {
-      // fallback silently
+      // fallback polling handles updates
     }
   };
 
@@ -446,69 +480,211 @@ export function subscribeMarketFeed(
       }
     }
 
-    // US Stocks
+    // US Stocks — Alpaca Markets only
     if (apiKeys.alpacaKey && apiKeys.alpacaSecret) {
       try {
-        const candles = await fetchAlpacaHistory(
-          symbolItem.symbol,
-          timeframe,
-          apiKeys.alpacaKey,
-          apiKeys.alpacaSecret
+        const [candles, snapTicker] = await Promise.all([
+          fetchAlpacaHistory(symbolItem.symbol, timeframe, apiKeys.alpacaKey, apiKeys.alpacaSecret),
+          fetchAlpacaSnapshotTicker(symbolItem.symbol, apiKeys.alpacaKey, apiKeys.alpacaSecret),
+        ]);
+        if (cancelled) return;
+        callbacks.onHistory(
+          candles,
+          snapTicker ?? computeTickerFromCandles(candles),
+          'Alpaca 实时',
+          'live'
         );
-        if (cancelled) return;
-        callbacks.onHistory(candles, computeTickerFromCandles(candles), 'Alpaca 实时', 'live');
-        if (apiKeys.finnhubKey) {
-          connectFinnhubWs(candles[candles.length - 1]);
-        } else {
-          timer = window.setInterval(async () => {
-            if (cancelled) return;
-            try {
-              const fresh = await fetchAlpacaHistory(
-                symbolItem.symbol,
-                timeframe,
-                apiKeys.alpacaKey,
-                apiKeys.alpacaSecret
-              );
-              if (!cancelled && fresh.length > 0) {
-                callbacks.onUpdate(fresh[fresh.length - 1]);
-              }
-            } catch {
-              // ignore transient poll error
+        connectAlpacaWs(candles[candles.length - 1]);
+        timer = window.setInterval(async () => {
+          if (cancelled) return;
+          try {
+            const fresh = await fetchAlpacaHistory(
+              symbolItem.symbol,
+              timeframe,
+              apiKeys.alpacaKey,
+              apiKeys.alpacaSecret
+            );
+            if (!cancelled && fresh.length > 0) {
+              callbacks.onUpdate(fresh[fresh.length - 1]);
             }
-          }, 15000);
-        }
+          } catch {
+            // ignore transient error
+          }
+        }, 20000);
         return;
       } catch {
-        // fall through
-      }
-    }
-
-    if (apiKeys.twelveDataKey) {
-      try {
-        const candles = await fetchTwelveDataHistory(symbolItem.symbol, timeframe, apiKeys.twelveDataKey);
+        const demo = generateDemoCandles(symbolItem, timeframe);
         if (cancelled) return;
-        callbacks.onHistory(candles, computeTickerFromCandles(candles), 'Twelve Data', 'live');
-        if (apiKeys.finnhubKey) {
-          connectFinnhubWs(candles[candles.length - 1]);
-        }
+        callbacks.onHistory(demo, computeTickerFromCandles(demo), 'Alpaca 密钥异常 · 模拟中', 'demo');
+        startDemoStream(demo, 'Alpaca 密钥异常 · 模拟中');
         return;
-      } catch {
-        // fall through
       }
     }
 
-    // Out-of-the-box demo stream for US stocks (with optional Finnhub WS overlay)
+    // No Alpaca key configured yet -> instant simulated preview
     const demo = generateDemoCandles(symbolItem, timeframe);
     if (cancelled) return;
-    if (apiKeys.finnhubKey) {
-      callbacks.onHistory(demo, computeTickerFromCandles(demo), 'Finnhub 实时', 'live');
-      connectFinnhubWs(demo[demo.length - 1]);
-    } else {
-      callbacks.onHistory(demo, computeTickerFromCandles(demo), '模拟实时 (可配免费API)', 'demo');
-      startDemoStream(demo, '模拟实时 (可配免费API)');
-    }
+    callbacks.onHistory(demo, computeTickerFromCandles(demo), '模拟模式 · 请配 Alpaca', 'demo');
+    startDemoStream(demo, '模拟模式 · 请配 Alpaca');
   };
 
   init();
   return cleanup;
+}
+
+/**
+ * Subscribe to live prices & % change for all watchlist symbols (Crypto via Binance, US Stocks via Alpaca or demo).
+ */
+export function subscribeWatchlistQuotes(
+  cryptoSymbols: SymbolItem[],
+  stockSymbols: SymbolItem[],
+  apiKeys: ApiKeys,
+  onQuotesUpdate: (patch: Record<string, WatchlistQuote>) => void
+): () => void {
+  let cancelled = false;
+  let cryptoWs: WebSocket | null = null;
+  let stockTimer: number | null = null;
+
+  const cryptoNames = cryptoSymbols.map((s) => s.symbol);
+  const cryptoSet = new Set(cryptoNames);
+
+  // 1. Crypto initial 24h REST snapshot + Binance live miniTicker stream
+  const startCryptoWatchlist = async () => {
+    try {
+      const encoded = encodeURIComponent(JSON.stringify(cryptoNames));
+      const res = await fetch(`https://data-api.binance.vision/api/v3/ticker/24hr?symbols=${encoded}`);
+      if (res.ok && !cancelled) {
+        const list: { symbol: string; lastPrice: string; priceChangePercent: string }[] = await res.json();
+        const patch: Record<string, WatchlistQuote> = {};
+        for (const item of list) {
+          patch[item.symbol] = {
+            price: Number(item.lastPrice),
+            changePercent: Number(item.priceChangePercent),
+          };
+        }
+        onQuotesUpdate(patch);
+      }
+    } catch {
+      // ignore initial snapshot failure
+    }
+
+    if (cancelled) return;
+    try {
+      const streams = cryptoNames.map((s) => `${s.toLowerCase()}@ticker`).join('/');
+      cryptoWs = new WebSocket(`wss://data-stream.binance.vision/stream?streams=${streams}`);
+      cryptoWs.onmessage = (event) => {
+        if (cancelled) return;
+        try {
+          const payload = JSON.parse(event.data);
+          const d = payload?.data;
+          if (!d || !cryptoSet.has(d.s)) return;
+          onQuotesUpdate({
+            [d.s]: {
+              price: Number(d.c),
+              changePercent: Number(d.P),
+            },
+          });
+        } catch {
+          // ignore
+        }
+      };
+    } catch {
+      // ignore
+    }
+  };
+
+  // 2. US Stocks watchlist via Alpaca Snapshots (or demo simulation if key not configured)
+  const startStockWatchlist = async () => {
+    const hasAlpaca = Boolean(apiKeys.alpacaKey && apiKeys.alpacaSecret);
+    if (hasAlpaca) {
+      const fetchSnapshots = async () => {
+        try {
+          const joined = stockSymbols.map((s) => s.symbol).join(',');
+          const url = `https://data.alpaca.markets/v2/stocks/snapshots?symbols=${encodeURIComponent(
+            joined
+          )}&feed=iex`;
+          const res = await fetch(url, {
+            headers: {
+              'APCA-API-KEY-ID': apiKeys.alpacaKey,
+              'APCA-API-SECRET-KEY': apiKeys.alpacaSecret,
+            },
+          });
+          if (!res.ok || cancelled) return;
+          const data = await res.json();
+          const patch: Record<string, WatchlistQuote> = {};
+          for (const sym of stockSymbols) {
+            const snap = data[sym.symbol];
+            if (!snap) continue;
+            const price = Number(snap?.latestTrade?.p ?? snap?.dailyBar?.c ?? 0);
+            const prevClose = Number(snap?.prevDailyBar?.c ?? snap?.dailyBar?.o ?? price);
+            if (!price) continue;
+            patch[sym.symbol] = {
+              price,
+              changePercent: prevClose ? ((price - prevClose) / prevClose) * 100 : 0,
+            };
+          }
+          if (Object.keys(patch).length > 0) {
+            onQuotesUpdate(patch);
+          }
+        } catch {
+          // ignore
+        }
+      };
+
+      await fetchSnapshots();
+      if (!cancelled) {
+        stockTimer = window.setInterval(fetchSnapshots, 12000);
+      }
+      return;
+    }
+
+    // Seed & tick demo quotes when Alpaca key is not yet entered
+    const state: Record<string, { base: number; price: number }> = {};
+    const initialPatch: Record<string, WatchlistQuote> = {};
+    for (const sym of stockSymbols) {
+      const rand = createSeededRandom(`wl-${sym.symbol}`);
+      const base = sym.basePrice ?? 120;
+      const pct = (rand() - 0.46) * 4.2;
+      const price = Number((base * (1 + pct / 100)).toFixed(sym.decimals));
+      state[sym.symbol] = { base, price };
+      initialPatch[sym.symbol] = { price, changePercent: pct };
+    }
+    onQuotesUpdate(initialPatch);
+
+    stockTimer = window.setInterval(() => {
+      if (cancelled) return;
+      const patch: Record<string, WatchlistQuote> = {};
+      for (const sym of stockSymbols) {
+        const cur = state[sym.symbol];
+        const nextPrice = Number(
+          Math.max(1, cur.price * (1 + (Math.random() - 0.498) * 0.0025)).toFixed(sym.decimals)
+        );
+        cur.price = nextPrice;
+        patch[sym.symbol] = {
+          price: nextPrice,
+          changePercent: ((nextPrice - cur.base) / cur.base) * 100,
+        };
+      }
+      onQuotesUpdate(patch);
+    }, 2500);
+  };
+
+  startCryptoWatchlist();
+  startStockWatchlist();
+
+  return () => {
+    cancelled = true;
+    if (cryptoWs) {
+      try {
+        cryptoWs.close();
+      } catch {
+        // ignore
+      }
+      cryptoWs = null;
+    }
+    if (stockTimer !== null) {
+      window.clearInterval(stockTimer);
+      stockTimer = null;
+    }
+  };
 }

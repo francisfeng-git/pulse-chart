@@ -31,6 +31,11 @@ export interface TickerStats {
   volume24h: number;
 }
 
+export interface WatchlistQuote {
+  price: number;
+  changePercent: number;
+}
+
 export interface IndicatorSettings {
   ma: boolean;
   ema: boolean;
@@ -42,6 +47,14 @@ export interface IndicatorSettings {
 
 export type DrawingTool = 'cursor' | 'trendline' | 'hline' | 'ray' | 'rect' | 'fib';
 
+export type LineDashStyle = 'solid' | 'dashed' | 'dotted';
+
+export interface DrawingStyle {
+  color: string;
+  lineWidth: number;
+  lineStyle: LineDashStyle;
+}
+
 export interface DrawingPoint {
   time: number;
   price: number;
@@ -52,13 +65,13 @@ export interface DrawingItem {
   tool: Exclude<DrawingTool, 'cursor'>;
   points: DrawingPoint[];
   color: string;
+  lineWidth?: number;
+  lineStyle?: LineDashStyle;
 }
 
 export interface ApiKeys {
   alpacaKey: string;
   alpacaSecret: string;
-  twelveDataKey: string;
-  finnhubKey: string;
 }
 
 export type FeedStatus = 'connecting' | 'live' | 'demo' | 'error';

@@ -7,6 +7,7 @@ import {
   Moon,
   MousePointer2,
   MoveUpRight,
+  Palette,
   PanelRight,
   Search,
   SlidersHorizontal,
@@ -21,23 +22,27 @@ import {
   ApiKeys,
   Candle,
   DrawingItem,
+  DrawingStyle,
   DrawingTool,
   FeedStatus,
   IndicatorSettings,
+  LineDashStyle,
   MarketType,
   SymbolItem,
   ThemeMode,
   TickerStats,
   Timeframe,
+  WatchlistQuote,
 } from './types';
 import { ALL_SYMBOLS, CRYPTO_SYMBOLS, TIMEFRAMES, US_STOCK_SYMBOLS } from './data/symbols';
-import { computeTickerFromCandles, subscribeMarketFeed } from './data/marketFeed';
+import { computeTickerFromCandles, subscribeMarketFeed, subscribeWatchlistQuotes } from './data/marketFeed';
 import { ChartWorkspace } from './components/ChartWorkspace';
 import { SettingsModal } from './components/SettingsModal';
 
 const STORAGE_THEME = 'pulsechart_theme';
 const STORAGE_KEYS = 'pulsechart_api_keys';
 const STORAGE_DRAWINGS = 'pulsechart_drawings_v1';
+const STORAGE_DRAW_STYLE = 'pulsechart_draw_style_v1';
 
 const DRAWING_TOOLS: { id: DrawingTool; label: string; icon: React.ReactNode }[] = [
   { id: 'cursor', label: '十字光标', icon: <MousePointer2 size={16} /> },
@@ -48,14 +53,37 @@ const DRAWING_TOOLS: { id: DrawingTool; label: string; icon: React.ReactNode }[]
   { id: 'fib', label: '斐波那契', icon: <SlidersHorizontal size={16} /> },
 ];
 
+const LINE_COLORS = [
+  { hex: '#3B82F6', name: '亮蓝' },
+  { hex: '#F59E0B', name: '琥珀' },
+  { hex: '#10B981', name: '翠绿' },
+  { hex: '#EF4444', name: '绯红' },
+  { hex: '#A855F7', name: '紫罗兰' },
+  { hex: '#94A3B8', name: '银灰' },
+];
+
+const LINE_WIDTHS = [1, 2, 3, 4];
+
+const LINE_STYLES: { id: LineDashStyle; label: string }[] = [
+  { id: 'solid', label: '实线' },
+  { id: 'dashed', label: '虚线' },
+  { id: 'dotted', label: '点线' },
+];
+
 function loadSavedKeys(): ApiKeys {
   try {
     const raw = localStorage.getItem(STORAGE_KEYS);
-    if (raw) return { alpacaKey: '', alpacaSecret: '', twelveDataKey: '', finnhubKey: '', ...JSON.parse(raw) };
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      return {
+        alpacaKey: parsed.alpacaKey ?? '',
+        alpacaSecret: parsed.alpacaSecret ?? '',
+      };
+    }
   } catch {
     // ignore
   }
-  return { alpacaKey: '', alpacaSecret: '', twelveDataKey: '', finnhubKey: '' };
+  return { alpacaKey: '', alpacaSecret: '' };
 }
 
 function loadSavedDrawings(): Record<string, DrawingItem[]> {
@@ -66,6 +94,23 @@ function loadSavedDrawings(): Record<string, DrawingItem[]> {
     // ignore
   }
   return {};
+}
+
+function loadSavedDrawStyle(): DrawingStyle {
+  try {
+    const raw = localStorage.getItem(STORAGE_DRAW_STYLE);
+    if (raw) {
+      const p = JSON.parse(raw);
+      return {
+        color: p.color || '#3B82F6',
+        lineWidth: Number(p.lineWidth) || 2,
+        lineStyle: p.lineStyle || 'solid',
+      };
+    }
+  } catch {
+    // ignore
+  }
+  return { color: '#3B82F6', lineWidth: 2, lineStyle: 'solid' };
 }
 
 export function App() {
@@ -81,20 +126,25 @@ export function App() {
   const [feedStatus, setFeedStatus] = useState<FeedStatus>('connecting');
   const [sourceLabel, setSourceLabel] = useState<string>('连接中...');
 
+  // Default: NO indicators shown on initial load; user toggles them on demand
   const [indicators, setIndicators] = useState<IndicatorSettings>({
-    ma: true,
+    ma: false,
     ema: false,
     boll: false,
-    vol: true,
-    macd: true,
-    rsi: true,
+    vol: false,
+    macd: false,
+    rsi: false,
   });
 
   const [activeTool, setActiveTool] = useState<DrawingTool>('cursor');
+  const [drawingStyle, setDrawingStyle] = useState<DrawingStyle>(loadSavedDrawStyle);
+  const [styleMenuOpen, setStyleMenuOpen] = useState(false);
+
   const [drawingsBySymbol, setDrawingsBySymbol] = useState<Record<string, DrawingItem[]>>(loadSavedDrawings);
   const [apiKeys, setApiKeys] = useState<ApiKeys>(loadSavedKeys);
   const [settingsOpen, setSettingsOpen] = useState(false);
 
+  const [watchlistQuotes, setWatchlistQuotes] = useState<Record<string, WatchlistQuote>>({});
   const [watchlistOpen, setWatchlistOpen] = useState(true);
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
@@ -107,16 +157,31 @@ export function App() {
     if (meta) meta.setAttribute('content', theme === 'dark' ? '#0B0E14' : '#F4F6FA');
   }, [theme]);
 
-  // Persist drawings
+  // Persist drawings & drawing style
   useEffect(() => {
     try {
       localStorage.setItem(STORAGE_DRAWINGS, JSON.stringify(drawingsBySymbol));
     } catch {
-      // ignore storage quota
+      // ignore
     }
   }, [drawingsBySymbol]);
 
-  // Subscribe to real-time feed
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_DRAW_STYLE, JSON.stringify(drawingStyle));
+    } catch {
+      // ignore
+    }
+  }, [drawingStyle]);
+
+  // Subscribe to real-time watchlist quotes (prices + % change)
+  useEffect(() => {
+    return subscribeWatchlistQuotes(CRYPTO_SYMBOLS, US_STOCK_SYMBOLS, apiKeys, (patch) => {
+      setWatchlistQuotes((prev) => ({ ...prev, ...patch }));
+    });
+  }, [apiKeys]);
+
+  // Subscribe to active chart real-time feed
   useEffect(() => {
     setCandles([]);
     const unsubscribe = subscribeMarketFeed(activeSymbol, timeframe, apiKeys, {
@@ -125,6 +190,13 @@ export function App() {
         setTicker(initialTicker);
         setSourceLabel(label);
         setFeedStatus(status);
+        setWatchlistQuotes((prev) => ({
+          ...prev,
+          [activeSymbol.symbol]: {
+            price: initialTicker.price,
+            changePercent: initialTicker.changePercent,
+          },
+        }));
       },
       onUpdate: (liveCandle) => {
         setCandles((prev) => {
@@ -139,18 +211,29 @@ export function App() {
             return prev;
           }
           setTicker((prevTicker) => {
-            if (!prevTicker) return computeTickerFromCandles(next);
-            const baseOpen = prevTicker.price - prevTicker.change;
-            const change = liveCandle.close - baseOpen;
-            const changePercent = baseOpen ? (change / baseOpen) * 100 : 0;
-            return {
-              ...prevTicker,
-              price: liveCandle.close,
-              change,
-              changePercent,
-              high24h: Math.max(prevTicker.high24h, liveCandle.high),
-              low24h: prevTicker.low24h > 0 ? Math.min(prevTicker.low24h, liveCandle.low) : liveCandle.low,
-            };
+            const updated = !prevTicker
+              ? computeTickerFromCandles(next)
+              : (() => {
+                  const baseOpen = prevTicker.price - prevTicker.change;
+                  const change = liveCandle.close - baseOpen;
+                  const changePercent = baseOpen ? (change / baseOpen) * 100 : 0;
+                  return {
+                    ...prevTicker,
+                    price: liveCandle.close,
+                    change,
+                    changePercent,
+                    high24h: Math.max(prevTicker.high24h, liveCandle.high),
+                    low24h: prevTicker.low24h > 0 ? Math.min(prevTicker.low24h, liveCandle.low) : liveCandle.low,
+                  };
+                })();
+            setWatchlistQuotes((prevQ) => ({
+              ...prevQ,
+              [activeSymbol.symbol]: {
+                price: updated.price,
+                changePercent: updated.changePercent,
+              },
+            }));
+            return updated;
           });
           return next;
         });
@@ -253,6 +336,78 @@ export function App() {
     return v.toFixed(0);
   };
 
+  const stylePopover = styleMenuOpen && (
+    <div className="style-popover" onClick={(e) => e.stopPropagation()}>
+      <div className="style-popover-header">
+        <span>线段样式</span>
+        <button type="button" className="clear-search" onClick={() => setStyleMenuOpen(false)}>
+          <X size={14} />
+        </button>
+      </div>
+
+      <div className="style-section">
+        <span className="style-label">颜色</span>
+        <div className="color-swatches">
+          {LINE_COLORS.map((c) => (
+            <button
+              key={c.hex}
+              type="button"
+              className={`color-swatch ${drawingStyle.color === c.hex ? 'active' : ''}`}
+              style={{ backgroundColor: c.hex }}
+              title={c.name}
+              onClick={() => setDrawingStyle((s) => ({ ...s, color: c.hex }))}
+            />
+          ))}
+        </div>
+      </div>
+
+      <div className="style-section">
+        <span className="style-label">粗细</span>
+        <div className="style-btn-row">
+          {LINE_WIDTHS.map((w) => (
+            <button
+              key={w}
+              type="button"
+              className={`style-opt-btn ${drawingStyle.lineWidth === w ? 'active' : ''}`}
+              onClick={() => setDrawingStyle((s) => ({ ...s, lineWidth: w }))}
+            >
+              <span className="width-preview" style={{ height: `${w}px`, background: drawingStyle.color }} />
+              <span>{w}px</span>
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div className="style-section">
+        <span className="style-label">线型</span>
+        <div className="style-btn-row">
+          {LINE_STYLES.map((st) => (
+            <button
+              key={st.id}
+              type="button"
+              className={`style-opt-btn ${drawingStyle.lineStyle === st.id ? 'active' : ''}`}
+              onClick={() => setDrawingStyle((s) => ({ ...s, lineStyle: st.id }))}
+            >
+              <svg width="26" height="6" viewBox="0 0 26 6">
+                <line
+                  x1="1"
+                  y1="3"
+                  x2="25"
+                  y2="3"
+                  stroke={drawingStyle.color}
+                  strokeWidth="2"
+                  strokeDasharray={st.id === 'dashed' ? '5 3' : st.id === 'dotted' ? '2 3' : undefined}
+                  strokeLinecap={st.id === 'dotted' ? 'round' : 'butt'}
+                />
+              </svg>
+              <span>{st.label}</span>
+            </button>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+
   const watchlistContent = (
     <>
       <div className="watchlist-tabs">
@@ -287,9 +442,16 @@ export function App() {
         )}
       </form>
 
+      <div className="watchlist-col-head">
+        <span>品种</span>
+        <span>最新价 / 涨跌幅</span>
+      </div>
+
       <div className="watchlist-items">
         {filteredSymbols.map((item) => {
           const isActive = item.symbol === activeSymbol.symbol;
+          const q = watchlistQuotes[item.symbol];
+          const qUp = (q?.changePercent ?? 0) >= 0;
           return (
             <button
               key={item.symbol}
@@ -301,9 +463,12 @@ export function App() {
                 <span className="wl-symbol">{item.display}</span>
                 <span className="wl-name">{item.name}</span>
               </div>
-              <span className={`wl-badge ${item.market === 'crypto' ? 'crypto' : 'stock'}`}>
-                {item.market === 'crypto' ? 'Crypto' : 'US'}
-              </span>
+              <div className="wl-right">
+                <span className="wl-price">{q ? q.price.toFixed(item.decimals) : '--'}</span>
+                <span className={`wl-pct ${qUp ? 'up' : 'down'}`}>
+                  {q ? `${qUp ? '+' : ''}${q.changePercent.toFixed(2)}%` : '--'}
+                </span>
+              </div>
             </button>
           );
         })}
@@ -312,7 +477,7 @@ export function App() {
   );
 
   return (
-    <div className="app-shell">
+    <div className="app-shell" onClick={() => styleMenuOpen && setStyleMenuOpen(false)}>
       {/* Level 1: Primary Top Navigation & Ticker Bar */}
       <header className="top-header">
         <div className="header-left">
@@ -336,7 +501,6 @@ export function App() {
             <ChevronDown size={14} className="mobile-only-inline" />
           </button>
 
-          {/* Primary Price Readout */}
           <div className="ticker-primary">
             <span className={`ticker-price ${isUp ? 'up' : 'down'}`}>
               {ticker ? ticker.price.toFixed(activeSymbol.decimals) : '--'}
@@ -346,7 +510,6 @@ export function App() {
             </span>
           </div>
 
-          {/* Secondary 24h Stats (Desktop) */}
           <div className="ticker-metrics desktop-only-flex">
             <div className="metric-item">
               <span className="metric-label">24H 最高</span>
@@ -368,7 +531,7 @@ export function App() {
             type="button"
             className={`status-pill status-${feedStatus}`}
             onClick={() => setSettingsOpen(true)}
-            title="点击配置免费美股数据源"
+            title="点击配置 Alpaca 美股 API"
           >
             <span className="status-dot" />
             <span className="status-text">{sourceLabel}</span>
@@ -378,8 +541,8 @@ export function App() {
             type="button"
             className="icon-btn"
             onClick={() => setSettingsOpen(true)}
-            title="API 数据源设置"
-            aria-label="API 数据源设置"
+            title="Alpaca 美股 API 设置"
+            aria-label="Alpaca 美股 API 设置"
           >
             <KeyRound size={16} />
           </button>
@@ -468,6 +631,24 @@ export function App() {
             </button>
           ))}
           <div className="rail-divider" />
+
+          {/* Line Style / Color / Width Trigger */}
+          <div className="rail-style-anchor">
+            <button
+              type="button"
+              className={`rail-btn ${styleMenuOpen ? 'active' : ''}`}
+              onClick={(e) => {
+                e.stopPropagation();
+                setStyleMenuOpen((o) => !o);
+              }}
+              title="线段样式：颜色 / 粗细 / 实线点线"
+            >
+              <span className="style-swatch-icon" style={{ backgroundColor: drawingStyle.color }} />
+            </button>
+            {stylePopover}
+          </div>
+
+          <div className="rail-divider" />
           <button
             type="button"
             className="rail-btn"
@@ -496,6 +677,7 @@ export function App() {
             theme={theme}
             indicators={indicators}
             activeTool={activeTool}
+            drawingStyle={drawingStyle}
             drawings={currentDrawings}
             onAddDrawing={handleAddDrawing}
             onDeleteDrawing={handleDeleteDrawing}
@@ -506,6 +688,9 @@ export function App() {
         {/* Right Watchlist Sidebar (Desktop) */}
         {watchlistOpen && <aside className="watchlist-sidebar desktop-only-flex">{watchlistContent}</aside>}
       </div>
+
+      {/* Mobile Floating Style Popover */}
+      {styleMenuOpen && <div className="mobile-style-sheet mobile-only-flex">{stylePopover}</div>}
 
       {/* Mobile Bottom Drawing Dock */}
       <nav className="mobile-drawing-dock mobile-only-flex" aria-label="移动端画线工具">
@@ -520,6 +705,17 @@ export function App() {
             <span>{tool.label}</span>
           </button>
         ))}
+        <button
+          type="button"
+          className={`dock-btn ${styleMenuOpen ? 'active' : ''}`}
+          onClick={(e) => {
+            e.stopPropagation();
+            setStyleMenuOpen((o) => !o);
+          }}
+        >
+          <Palette size={16} style={{ color: drawingStyle.color }} />
+          <span>线型</span>
+        </button>
         <button
           type="button"
           className="dock-btn"
